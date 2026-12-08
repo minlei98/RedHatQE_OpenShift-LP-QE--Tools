@@ -40,6 +40,7 @@ MakePreflightMocks() {
   : > "$BATS_TMPDIR/guest/validate-crash-settings.ps1"
   cat > "$BATS_TMPDIR/mockbin/virtctl" <<'EOF'
 #!/usr/bin/env bash
+[[ -z "${VIRTCTL_LOG:-}" ]] || printf '%s\n' "$*" >> "$VIRTCTL_LOG"
 [[ "$*" == *'memory-dump get --help'* || "$*" == *'memory-dump download --help'* ]] && exit 0
 exit 90
 EOF
@@ -109,29 +110,36 @@ MakePreflightTree() {
   preflightBin="$srcRoot/scripts/host/preflight-rhov.sh"
 }
 
+# Default recovery image: tag plus digest, the shape bsod-runner.sh passes.
+FIXTURE_IMAGE='registry.test/recovery:latest@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+
 # Optional inputs: preflightBin (default: in-tree script), validatorOverride (unset: the inert fixture;
 # empty: discover by name), configureDumpsOverride, preflightOut (default: a pre-created
-# $EVIDENCE_ROOT/<run ID>, as watch-crash.sh and trigger-bsod-intentional.sh create it) and minFreeGiB.
+# $EVIDENCE_ROOT/<run ID>, as watch-crash.sh and trigger-bsod-intentional.sh create it), minFreeGiB,
+# recoveryImage (default: FIXTURE_IMAGE; empty: no --recovery-image flag), recoveryImageEnv
+# (BSOD_DET__RECOVERY__IMAGE) and preflightRunId (default: fixture-run-001).
 RunPreflight() {
-  local runId=fixture-run-001
+  local runId="${preflightRunId:-fixture-run-001}"
+  local -a imageArgArr=(--recovery-image "${recoveryImage-$FIXTURE_IMAGE}")
+  [[ -n "${recoveryImage-$FIXTURE_IMAGE}" ]] || imageArgArr=()
   local out="${preflightOut:-$EVIDENCE_ROOT/$runId}"
   [[ -n "${preflightOut:-}" ]] || mkdir -p "$out"
   run env PATH="$BATS_TMPDIR/mockbin:$PATH" REAL_PYTHON="$REAL_PYTHON" EVIDENCE_ROOT="$EVIDENCE_ROOT" \
     FIXTURE_DIR="$fixtures" OC_LOG="$OC_LOG" CFG_JSON="${CFG_JSON:-}" PREFLIGHT_OK_JSON="$PREFLIGHT_OK_JSON" \
     PROBE_PHASE="${PROBE_PHASE:-}" HANG_VM_GET="${HANG_VM_GET:-0}" \
     MOUNT_TARGET="${MOUNT_TARGET:-}" MOUNT_SOURCE="${MOUNT_SOURCE:-}" MOUNT_FSTYPE="${MOUNT_FSTYPE:-}" \
-    MOUNT_AVAIL="${MOUNT_AVAIL:-}" FINDMNT_LOG="$BATS_TMPDIR/findmnt.log" \
+    MOUNT_AVAIL="${MOUNT_AVAIL:-}" FINDMNT_LOG="$BATS_TMPDIR/findmnt.log" VIRTCTL_LOG="$BATS_TMPDIR/virtctl.log" \
     GA_LOG="$BATS_TMPDIR/guest-agent.log" APPLY_LOG="$BATS_TMPDIR/apply.log" \
     BSOD_DET__GUEST_AGENT__BIN="$BATS_TMPDIR/mockbin/guest-agent" \
     BSOD_DET__VALIDATE__CRASH_SETTINGS="${validatorOverride-$BATS_TMPDIR/guest/validate-crash-settings.ps1}" \
     BSOD_DET__CONFIGURE__DUMPS="${configureDumpsOverride:-}" BSOD_DET__EVIDENCE__MIN_FREE_GIB="${minFreeGiB:-}" \
+    BSOD_DET__RECOVERY__IMAGE="${recoveryImageEnv:-}" \
     BSOD_DET__COMMAND__TIMEOUT="${BSOD_COMMAND_TIMEOUT:-2}" \
     bash "${preflightBin:-$hostDir/preflight-rhov.sh}" --ns fixture-ns --vm fixture-vm --out "$out" \
       --metadata "$out/recovery-metadata.json" --run-id "$runId" \
       --evidence-mount "$EVIDENCE_ROOT" --evidence-volume-kind pvc --evidence-storage-id fixture-evidence-pvc \
       --snap-class fixture-snapshot-class \
-      --recovery-image 'registry.test/recovery@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' \
-      --memory-dump-pvc fixture-memory --require-trigger "${preflightExtraArr[@]}"
+      "${imageArgArr[@]}" --memory-dump-pvc fixture-memory --require-trigger "${preflightExtraArr[@]}"
 }
 
 @test 'preflight proves mount identity, recovery probe, validator, and disk-to-PVC mapping' {
@@ -151,7 +159,7 @@ RunPreflight() {
   [ "$(jq -r .vm "$metadata")" = fixture-vm ]
   [ "$(jq -r .launcherPod "$metadata")" = virt-launcher-fixture-vm-current ]
   [ "$(jq -r .domain "$metadata")" = fixture-ns_fixture-vm ]
-  [ "$(jq -r .recoveryImage "$metadata")" = 'registry.test/recovery@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' ]
+  [ "$(jq -r .recoveryImage "$metadata")" = "$FIXTURE_IMAGE" ]
   [ "$(jq -r .recoveryImageContract "$metadata")" = 'bash+guestfish-v1' ]
   [ "$(jq -r .artifacts.notMyFault.status "$metadata")" = staged ]
   # The probe Pod satisfies the restricted Pod Security profile.
@@ -211,6 +219,40 @@ RunPreflight() {
     [ "$status" -ne 0 ]; [[ "$output" == *'[config] BSOD_DET__EVIDENCE__MIN_FREE_GIB'*'must be a whole number of GiB (0-999999)'* ]]
     [ ! -e "$OC_LOG" ]; [ ! -e "$BATS_TMPDIR/findmnt.log" ]
   done
+}
+
+@test 'preflight requires a digest-pinned recovery image before any external call' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  # Not created in advance, so a rejection must leave the evidence root untouched.
+  preflightOut="$EVIDENCE_ROOT/fixture-run-001"
+  local digest=''
+  digest="sha256:$(printf 'b%.0s' {1..64})"
+  # An empty value omits the flag, with BSOD_DET__RECOVERY__IMAGE unset too.
+  for recoveryImage in 'registry.test/recovery:latest' 'registry.test/recovery' "registry.test/recovery@${digest:0:70}" \
+    "registry.test/recovery@${digest}0" "registry.test/recovery@sha512:${digest#sha256:}${digest#sha256:}" ''; do
+    RunPreflight
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"[config] --recovery-image or BSOD_DET__RECOVERY__IMAGE must be digest-pinned as IMAGE[:TAG]@sha256:<64 hex digits>, got: ${recoveryImage:-<empty>}"* ]]
+    [ ! -e "$OC_LOG" ]; [ ! -e "$BATS_TMPDIR/virtctl.log" ]; [ ! -e "$BATS_TMPDIR/findmnt.log" ]
+    [ ! -e "$BATS_TMPDIR/guest-agent.log" ]; [ ! -e "$preflightOut" ]
+  done
+  # The default image bsod-runner.sh passes (tag plus digest) with a run ID in its format reaches the probe
+  # Pod and the metadata unchanged, next to the fields the runner and watch-crash.sh read.
+  recoveryImage='quay.io/konveyor/oadp-vmfr-access:latest@sha256:e26c74ce8957768bd0bca7fdec01e28874c834cfdbea6fb9e8a5136ec7548cf0'
+  preflightRunId=20261208T101500Z-intentional-4242-17; preflightOut="$EVIDENCE_ROOT/$preflightRunId"; mkdir "$preflightOut"
+  RunPreflight
+  [ "$status" -eq 0 ]
+  jq -e --arg image "$recoveryImage" --arg run "$preflightRunId" --arg out "$(realpath "$preflightOut")" \
+    '.recoveryImage == $image and .runId == $run and .outputDir == $out and
+     .launcherPod == "virt-launcher-fixture-vm-current" and .domain == "fixture-ns_fixture-vm"' "$preflightOut/recovery-metadata.json"
+  jq -se --arg image "$recoveryImage" 'map(select(.kind == "Pod")) | length == 1 and .[0].spec.containers[0].image == $image' \
+    "$BATS_TMPDIR/apply.log"
+  # Without the flag, a pinned BSOD_DET__RECOVERY__IMAGE is used.
+  rm -rf "$preflightOut"; mkdir "$preflightOut"; : > "$BATS_TMPDIR/apply.log"
+  recoveryImageEnv="registry.test/recovery@${digest}"; recoveryImage=''; RunPreflight
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .recoveryImage "$preflightOut/recovery-metadata.json")" = "$recoveryImageEnv" ]
 }
 
 @test 'preflight validates run output placement before creating it' {

@@ -135,7 +135,7 @@ while (($#)); do
     case "${1}" in
       (--require-trigger) cfgArr[isTriggerRequired]=1; shift;;
       (-h|--help)
-        echo "usage: ${scrName} --ns NS --vm VM --out RUN_DIR --metadata FILE --run-id ID --evidence-mount MOUNT --evidence-volume-kind pvc|network|csi --evidence-storage-id ID --snap-class CLASS --recovery-image IMAGE --memory-dump-pvc PVC [--disk-target vda] [--require-trigger]"
+        echo "usage: ${scrName} --ns NS --vm VM --out RUN_DIR --metadata FILE --run-id ID --evidence-mount MOUNT --evidence-volume-kind pvc|network|csi --evidence-storage-id ID --snap-class CLASS --recovery-image IMAGE@sha256:DIGEST --memory-dump-pvc PVC [--disk-target vda] [--require-trigger]"
         exit 0
         ;;
       (*)
@@ -157,7 +157,7 @@ done
 typeset -a cfgRuleArr=(
     runId           '^[a-zA-Z0-9][a-zA-Z0-9._-]{5,80}$'      "run ID '${cfgArr[runId]}' is invalid"
     snapClass       .                                        'snapshot class is required'
-    recoveryImage   .                                        'recovery image is required (--recovery-image)'
+    recoveryImage   '@sha256:[0-9a-fA-F]{64}$'               "--recovery-image or BSOD_DET__RECOVERY__IMAGE must be digest-pinned as IMAGE[:TAG]@sha256:<64 hex digits>, got: ${cfgArr[recoveryImage]:-<empty>}"
     memoryPvc       .                                        'a dedicated KubeVirt memory-dump PVC is required'
     evidenceKind    '^(pvc|network|csi)$'                    'evidence volume kind must explicitly be pvc, network, or csi'
     evidenceId      '^[A-Za-z0-9][A-Za-z0-9._:/-]+$'         'evidence storage ID is required and must be stable'

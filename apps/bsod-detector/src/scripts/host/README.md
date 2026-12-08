@@ -159,7 +159,7 @@ it writes the recovery metadata that `watch-crash.sh` and `extract--guest-os--cr
 ```
 preflight-rhov.sh --ns NS --vm VM --out RUN_DIR --metadata FILE --run-id ID \
     --evidence-mount MOUNT --evidence-volume-kind pvc|network|csi --evidence-storage-id ID \
-    --snap-class CLASS --recovery-image IMAGE --memory-dump-pvc PVC [--disk-target vda] [--require-trigger]
+    --snap-class CLASS --recovery-image IMAGE@sha256:DIGEST --memory-dump-pvc PVC [--disk-target vda] [--require-trigger]
 ```
 
 Callers: `watch-crash.sh` (when started without `--metadata`) and `trigger-bsod-intentional.sh` (with `--require-trigger`). Both
@@ -197,7 +197,7 @@ file must match; a missing file or a name found in more than one directory is fa
 
 | Phase | Checks | Side effects |
 |---|---|---|
-| `args`, `tools`, `config` | Known flags; required tools; required values; run ID format; DNS-label names; evidence kind and storage ID; `BSOD_DET__EVIDENCE__MIN_FREE_GIB` format; validator override name | None |
+| `args`, `tools`, `config` | Known flags; required tools; required values; run ID format; DNS-label names; evidence kind and storage ID; recovery image digest pin; `BSOD_DET__EVIDENCE__MIN_FREE_GIB` format; validator override name | None |
 | `local-inputs` | Watcher helpers in this directory (see Prerequisites); input discovery (above); `virtctl memory-dump` support | None |
 | `evidence-storage` | Evidence directory exists and is not a symlink. Without the identity marker (below): the filesystem that contains it (`findmnt -T`) is not `overlay`, `tmpfs`, `ramfs` or `rootfs`, is a network filesystem for kind `network`, and has at least the free-space floor available | None |
 | `run-output` | `--out` resolves to a direct child of the evidence directory named after the run ID; checked before it is created. It must then be empty and writable | Creates `RUN_DIR` if missing, sets it to `0700`, writes and removes a durability probe file |
@@ -219,8 +219,10 @@ it is missing. That PVC is not what backs the local evidence directory.
 `--evidence-storage-id`, the `findmnt`, filesystem type and free-space checks are skipped and the metadata records a fixed test
 filesystem.
 
-**Recovery image**: `--recovery-image` (or `BSOD_DET__RECOVERY__IMAGE`) must be non-empty; a tag or a digest reference is accepted.
-It is used only for the probe Pod and recorded in the metadata. Offline extraction selects its own image
+**Recovery image**: `--recovery-image` (or `BSOD_DET__RECOVERY__IMAGE`) must be digest-pinned: it must end in
+`@sha256:<64 hex digits>`, optionally after a tag (`IMAGE:TAG@sha256:DIGEST`, the form that `bsod-runner.sh` from PR #64
+passes by default). Any other reference, such as a tag alone, is refused in the `config` phase, before any cluster call or
+file change. It is used only for the probe Pod and recorded unchanged in the metadata. Offline extraction selects its own image
 (`BSOD_DET__GUEST_FS__CTR_IMG`).
 
 **Environment variables**:
