@@ -203,7 +203,7 @@ file must match; a missing file or a name found in more than one directory is fa
 | `run-output` | `--out` resolves to a direct child of the evidence directory named after the run ID; checked before it is created. It must then be empty and writable | Creates `RUN_DIR` if missing, sets it to `0700`, writes and removes a durability probe file |
 | `vm` | VM `runStrategy: Manual`; VMI `Running`; one running launcher Pod; the libvirt disk maps to exactly one PVC (`reliability.py map-disk`); guest PVC is Block mode with a storage class and size | Temporary local files, removed on exit |
 | `storage` | Evidence PVC (unless kind `network` with the identity marker) and memory-dump PVC are Bound and Filesystem mode; memory-dump PVC differs from the guest PVC; snapshot driver matches the provisioner; VolumeSnapshot API present | Creates a missing PVC (ReadWriteOnce, guest storage class; evidence `BSOD_DET__EVIDENCE__STORAGE_SIZE`, memory-dump guest disk size) and waits up to 120 s for it to bind |
-| `rbac` | `oc auth can-i` for every permission the watcher and extractor need | None |
+| `rbac` | `oc auth can-i` in the VM namespace: first `create` on the `pods/portforward` subresource (see Port-forward permission), then the VM, Pod, event, PVC and VolumeSnapshot permissions listed in the script | None |
 | `recovery-image` | A probe Pod checks the recovery image for `bash` and `guestfish`, runs `guestfish --version` and must succeed within 120 s | Temporary Pod (restricted profile: non-root, `RuntimeDefault` seccomp, no privilege escalation, read-only root filesystem, all capabilities dropped, no service-account token), deleted afterwards and on exit |
 | `guest` | QEMU guest agent answers one of 5 pings; validator JSON is exactly one document with `script`, `action: validated`, `ok`, `matchesRecommended`, `pageFile.adequate` true and `current.AutoReboot` 0; with `--require-trigger`, NotMyFault staged from `https://download.sysinternals.com/` with SHA-256 values; `C:\Windows` present; `MEMORY.DMP` inventory | Uploads the validator and `crash-control.json` to `C:\Windows\Temp`; with `--require-trigger` the validator stages NotMyFault in `C:\Temp\nmf` |
 | `metadata` | All metadata fields present | Writes `--metadata` (mode `0600`, through a temporary file) |
@@ -218,6 +218,16 @@ it is missing. That PVC is not what backs the local evidence directory.
 **Identity marker (test mode)**: when `<evidence directory>/.bsod-storage-identity` is a regular file whose content equals
 `--evidence-storage-id`, the `findmnt`, filesystem type and free-space checks are skipped and the metadata records a fixed test
 filesystem.
+
+**Port-forward permission**: `watch-crash.sh` downloads the memory dump with `virtctl vmexport download --port-forward
+-n <namespace>`, which opens a port-forward to the export server Pod: a request to that Pod's `portforward` subresource in the
+VM namespace. Preflight checks it with `oc auth can-i create pods --subresource=portforward -n <namespace>`; written as
+`pods/portforward`, `auth can-i` would check a Pod named `portforward` instead. A denial stops preflight in the `rbac` phase,
+before the probe Pod and any guest call, with an error naming the subresource and the namespace. The check is a self access
+review only. It does not open a port-forward, create an export or grant anything, and it does not check the other access the
+download uses (reading the VirtualMachineExport, its Service and its token Secret, listing Pods), that the export server Pod is
+reachable, or the `get` verb that WebSocket port-forward requests are authorized with on clusters without the
+`AuthorizePodWebsocketUpgradeCreatePermission` feature gate (on by default from Kubernetes 1.35).
 
 **Recovery image**: `--recovery-image` (or `BSOD_DET__RECOVERY__IMAGE`) must be digest-pinned: it must end in
 `@sha256:<64 hex digits>`, optionally after a tag (`IMAGE:TAG@sha256:DIGEST`, the form that `bsod-runner.sh` from PR #64

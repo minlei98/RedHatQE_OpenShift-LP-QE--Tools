@@ -278,6 +278,12 @@ typeset snapshotDriver=''; snapshotDriver="$(oc --request-timeout=30s get volume
 oc --request-timeout=30s api-resources --api-group snapshot.storage.k8s.io -o name | grep -x volumesnapshots.snapshot.storage.k8s.io 1> /dev/null || Die 'VolumeSnapshot API v1 is unavailable'
 
 phase=rbac
+# watch-crash.sh downloads the memory dump with `virtctl vmexport download --port-forward -n <namespace>`, which
+# opens a port-forward through the portforward subresource of the export server Pod in that namespace. `auth can-i`
+# reads a slash as TYPE/NAME (pods/portforward would mean a Pod named portforward), so the subresource is passed with
+# --subresource.
+[[ "$(oc --request-timeout=30s auth can-i create pods --subresource=portforward -n "${cfgArr[ns]}")" == yes ]] ||
+    Die "RBAC denies 'create' on the pods/portforward subresource in namespace ${cfgArr[ns]} (needed by virtctl vmexport download --port-forward)"
 typeset -a permArr=(
   'get virtualmachines.kubevirt.io' 'update virtualmachines.kubevirt.io'
   'get virtualmachineinstances.kubevirt.io' 'update virtualmachines/stop.subresources.kubevirt.io'

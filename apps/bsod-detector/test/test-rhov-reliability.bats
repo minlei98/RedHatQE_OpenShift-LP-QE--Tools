@@ -81,7 +81,10 @@ case "$1 $2" in
     fi ;;
   'get storageclass') cat "$FIXTURE_DIR/storageclass.json" ;;
   'get volumesnapshotclass') cat "$FIXTURE_DIR/volumesnapshotclass.json" ;;
-  'auth can-i') echo yes ;;
+  'auth can-i')
+    # CAN_I_DENY: answer "no" (exit 1, as oc does) to the access check whose arguments contain it.
+    if [[ -n "${CAN_I_DENY:-}" && "$*" == *"$CAN_I_DENY"* ]]; then echo no; exit 1; fi
+    echo yes ;;
   'exec -n') cat "$FIXTURE_DIR/domain-rootdisk.fixture" ;;
   'apply -f') cat >> "$APPLY_LOG" ;;
   'delete pod') exit 0 ;;
@@ -129,7 +132,7 @@ RunPreflight() {
     PROBE_PHASE="${PROBE_PHASE:-}" HANG_VM_GET="${HANG_VM_GET:-0}" \
     MOUNT_TARGET="${MOUNT_TARGET:-}" MOUNT_SOURCE="${MOUNT_SOURCE:-}" MOUNT_FSTYPE="${MOUNT_FSTYPE:-}" \
     MOUNT_AVAIL="${MOUNT_AVAIL:-}" FINDMNT_LOG="$BATS_TMPDIR/findmnt.log" VIRTCTL_LOG="$BATS_TMPDIR/virtctl.log" \
-    GA_LOG="$BATS_TMPDIR/guest-agent.log" APPLY_LOG="$BATS_TMPDIR/apply.log" \
+    GA_LOG="$BATS_TMPDIR/guest-agent.log" APPLY_LOG="$BATS_TMPDIR/apply.log" CAN_I_DENY="${CAN_I_DENY:-}" \
     BSOD_DET__GUEST_AGENT__BIN="$BATS_TMPDIR/mockbin/guest-agent" \
     BSOD_DET__VALIDATE__CRASH_SETTINGS="${validatorOverride-$BATS_TMPDIR/guest/validate-crash-settings.ps1}" \
     BSOD_DET__CONFIGURE__DUMPS="${configureDumpsOverride:-}" BSOD_DET__EVIDENCE__MIN_FREE_GIB="${minFreeGiB:-}" \
@@ -319,6 +322,26 @@ RunPreflight() {
   mv "$hostTree/reliability.py" "$BATS_TMPDIR/app/src/scripts/guest/"; RunPreflight
   [ "$status" -ne 0 ]; [[ "$output" == *"watcher helper is missing or not readable: $hostTree/reliability.py"* ]]
   [ ! -e "$OC_LOG" ]
+}
+
+@test 'preflight checks the pods/portforward subresource that vmexport download --port-forward needs' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks; preflightExtraArr=()
+  local check='auth can-i create pods --subresource=portforward -n fixture-ns'
+  # Allowed: the subresource form is checked in the VM namespace, before the probe Pod and the guest.
+  RunPreflight
+  [ "$status" -eq 0 ]
+  [ "$(grep -cxF "$check" "$OC_LOG")" -eq 1 ]
+  if grep -F 'pods/portforward' "$OC_LOG"; then false; fi
+  [ "$(grep -nxF "$check" "$OC_LOG" | cut -d: -f1)" -lt "$(grep -n '^apply -f' "$OC_LOG" | head -1 | cut -d: -f1)" ]
+  # Denied: preflight stops in the rbac phase, naming the subresource and namespace; no probe Pod, no guest call.
+  rm -rf "$EVIDENCE_ROOT/fixture-run-001" "$OC_LOG" "$BATS_TMPDIR/apply.log" "$BATS_TMPDIR/guest-agent.log"
+  CAN_I_DENY='--subresource=portforward'; RunPreflight
+  [ "$status" -ne 0 ]
+  [[ "$output" == *'[rbac] RBAC denies '*create*' on the pods/portforward subresource in namespace fixture-ns (needed by virtctl vmexport download --port-forward)'* ]]
+  grep -qxF "$check" "$OC_LOG"
+  if grep -E '^(apply -f|get pod bsod-probe-)' "$OC_LOG"; then false; fi
+  [ ! -e "$BATS_TMPDIR/apply.log" ]; [ ! -e "$BATS_TMPDIR/guest-agent.log" ]
 }
 
 @test 'preflight remote-command failure is actionable and bounded' {
