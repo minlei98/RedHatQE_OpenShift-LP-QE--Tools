@@ -418,8 +418,8 @@ guest-agent.py <cmd>
 | `rhov-snapshot-recovery` | memory, json |
 
 No stage result file (such as `events.json` or `parse-dump-header.json`) is required or interpreted; a checksum
-manifest is verified only when present. Any other mode is recorded as an `unknown summary mode` stage error and fails
-the summary.
+manifest is verified only when present. Apart from these and the separate `fixture` mode (screenshot, memory, evtx,
+log), a mode is recorded as an `unknown summary mode` stage error and fails the summary.
 
 **Note**: `dump` is not a required type in these modes. The current extractor does not extract dumps; this policy is not a platform-availability guarantee.
 
@@ -714,8 +714,8 @@ guest-agent.py <cmd>
 | `intentional-rhov` | screenshot, memory, log, json |
 | `rhov-snapshot-recovery` | memory, json |
 
-No mode requires a loose EVTX file, a checksum manifest or a stage result; any other mode fails the summary as
-unknown.
+None of these modes requires a loose EVTX file, a checksum manifest or a stage result. Apart from these and the
+separate `fixture` mode (screenshot, memory, evtx, log), a mode fails the summary as unknown.
 
 #### Commands
 

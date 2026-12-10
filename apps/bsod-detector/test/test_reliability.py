@@ -406,7 +406,7 @@ class ExtractionArchiveTests(unittest.TestCase):
                 self.assertEqual(json.loads(result.stdout)['format'], expected)
                 self.assertTrue(isUnchanged)
 
-    def test_archive_with_more_members_than_the_bound_fails_without_reading_them_all(self):
+    def test_archive_with_more_members_than_the_bound_fails_and_is_left_unchanged(self):
         bound = LoadReliability().EXTRACTION_ARCHIVE_MAX_MEMBERS
         files = {**ExtractionFiles(), **{f'filler/{index:05d}': b'' for index in range(bound)}}
         (result, isUnchanged) = self.ValidateArchive(ExtractionArchiveBytes(files))
