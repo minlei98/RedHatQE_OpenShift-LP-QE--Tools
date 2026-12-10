@@ -422,9 +422,10 @@ def Classify(path: Path) -> str | None:
 #   System.evtx and Application.evtx (they are not loose files) and is checked without extracting it. `evtx` and
 #   `checksums` are not required: nothing in the pipeline writes checksums.sha256 (each artifact entry records its own
 #   sha256), and a manifest that is present is still verified. A dump is not required either (KVM pagefile / VirtIO
-#   Balloon). The deliberate-crash `intentional-rhov` mode is retired: like any other unknown mode it fails the summary.
+#   Balloon). `intentional-rhov` keeps its requirements: watch-crash.sh still writes it when run with --intentional.
 REQUIRED_TYPES = {
     'natural-rhov': {'screenshot', 'memory', 'log', 'json', 'archive'},
+    'intentional-rhov': {'screenshot', 'memory', 'log', 'json'},
     'rhov-snapshot-recovery': {'memory', 'json'},
     'fixture': {'screenshot', 'memory', 'evtx', 'log'},
 }
@@ -433,6 +434,7 @@ REQUIRED_TYPES = {
 #   parse-dump-header.json. A copy left by other tooling is inventoried and checksummed like any other JSON artifact.
 REQUIRED_RESULT_FILES = {
     'natural-rhov': set(),
+    'intentional-rhov': set(),
     'rhov-snapshot-recovery': set(),
 }
 

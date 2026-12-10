@@ -466,12 +466,20 @@ class ExtractionArchiveTests(unittest.TestCase):
         self.assertEqual([(item['type'], item['format']) for item in body['invalidArtifacts']], [('archive', 'archive[incomplete]')])
         self.assertEqual(body['missingRequiredArtifactTypes'], ['archive'])
 
-    def test_retired_intentional_mode_fails_the_summary_as_unknown(self):
-        result = self.SummarizeNaturalRun(ExtractionArchiveBytes(), mode='intentional-rhov')
+    def test_intentional_summary_keeps_its_requirements_without_the_archive(self):
+        # watch-crash.sh --intentional on this branch still writes this mode; it does not require the archive.
+        result = self.SummarizeNaturalRun(None, mode='intentional-rhov')
+        self.assertEqual(result.returncode, 0, result.stdout)
+        body = json.loads(result.stdout)
+        self.assertTrue(body['ok'])
+        self.assertEqual(body['missingRequiredArtifactTypes'], [])
+
+    def test_unknown_summary_mode_fails_the_summary(self):
+        result = self.SummarizeNaturalRun(ExtractionArchiveBytes(), mode='fixture-unknown-mode')
         self.assertNotEqual(result.returncode, 0)
         body = json.loads(result.stdout)
         self.assertFalse(body['ok'])
-        self.assertEqual(body['stageErrors'], [{'stage': 'summary', 'error': 'unknown summary mode: intentional-rhov'}])
+        self.assertEqual(body['stageErrors'], [{'stage': 'summary', 'error': 'unknown summary mode: fixture-unknown-mode'}])
 
 
 class GuestAgentExitTests(unittest.TestCase):
