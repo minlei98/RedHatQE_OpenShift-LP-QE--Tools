@@ -21,6 +21,14 @@ RELIABILITY = HOST / 'reliability.py'
 FIXTURES = APP / 'test' / 'fixtures'
 
 
+def LoadReliability():
+    '''Import reliability.py as a fresh module object (its CLI runs only under __main__).'''
+    spec = importlib.util.spec_from_file_location('reliability', RELIABILITY)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def RunHelper(*args, stdin=''):
     return subprocess.run(
         [sys.executable, str(RELIABILITY), *args], input=stdin, text=True,
@@ -80,6 +88,64 @@ def EvtxBytes():
     data[:8] = b'ElfFile\x00'
     struct.pack_into('<I', data, 0x78, 4096)
     return bytes(data)
+
+
+# Member paths of the offline extraction archive, as extract--guest-os--crash-info.sh lays them out.
+EXTRACTION_MEMORY = 'MEMORY.DMP'
+EXTRACTION_SYSTEM_EVTX = 'Windows/System32/winevt/Logs/System.evtx'
+EXTRACTION_APPLICATION_EVTX = 'Windows/System32/winevt/Logs/Application.evtx'
+EXTRACTION_ARCHIVE_NAME = 'guest-fs--crash-info--sda3.tgz'
+EXTRACTOR = HOST / 'extract--guest-os--crash-info.sh'
+
+
+def ExtractionFiles():
+    '''The extraction archive's files: an inert PAGEDU64 header as the page file copy, and both EVTX logs.'''
+    return {EXTRACTION_MEMORY: Pagedu64Bytes(), EXTRACTION_SYSTEM_EVTX: EvtxBytes(), EXTRACTION_APPLICATION_EVTX: EvtxBytes()}
+
+
+def ExtractionArchiveBytes(files=None, prefix='./', links=()):
+    '''
+    A gzip tar laid out like the archive the extractor writes with `tar zc -C <dir> ./`: the `prefix` root and each
+    parent directory as directory members ahead of the files under them. `files` maps member paths (under `prefix`)
+    to content, by default ExtractionFiles(); each name in `links` is added as a symlink. Built in memory.
+    '''
+    import tarfile
+    from pathlib import PurePosixPath
+
+    files = ExtractionFiles() if files is None else files
+    buffer = io.BytesIO()
+    directories = set()
+    with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+        def AddDirectory(name):
+            if name not in directories:
+                directories.add(name)
+                info = tarfile.TarInfo(name)
+                (info.type, info.mode) = (tarfile.DIRTYPE, 0o755)
+                archive.addfile(info)
+
+        if prefix:
+            AddDirectory(prefix)
+        for (name, data) in files.items():
+            for parent in reversed(PurePosixPath(name).parents[:-1]):
+                AddDirectory(f'{prefix}{parent}/')
+            info = tarfile.TarInfo(prefix + name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+        for name in links:
+            info = tarfile.TarInfo(prefix + name)
+            (info.type, info.linkname) = (tarfile.SYMTYPE, 'target')
+            archive.addfile(info)
+    return buffer.getvalue()
+
+
+def ExtractionArchiveWith(name, data):
+    '''A complete extraction archive with one member replaced or, with None, left out.'''
+    files = ExtractionFiles()
+    if data is None:
+        del files[name]
+    else:
+        files[name] = data
+    return ExtractionArchiveBytes(files)
 
 
 class ReliabilityTests(unittest.TestCase):
@@ -148,9 +214,15 @@ class ReliabilityTests(unittest.TestCase):
                 path.write_bytes(data)
                 result = RunHelper('validate-artifact', '--type', kind, '--path', str(path))
                 self.assertEqual(result.returncode, 0, (kind, result.stdout, result.stderr))
+            # A truncated dump (signature only) fails closed; a complete 0x2000-byte header passes.
             shortDump = Path(temporary) / 'short.dmp'
             shortDump.write_bytes(b'PAGEDU64' + bytes(8))
-            ok = RunHelper('validate-artifact', '--type', 'dump', '--path', str(shortDump))
+            short = RunHelper('validate-artifact', '--type', 'dump', '--path', str(shortDump))
+            self.assertNotEqual(short.returncode, 0, short.stdout)
+            self.assertEqual(json.loads(short.stdout)['format'], 'dump[truncated]')
+            fullDump = Path(temporary) / 'full.dmp'
+            fullDump.write_bytes(Pagedu64Bytes())
+            ok = RunHelper('validate-artifact', '--type', 'dump', '--path', str(fullDump))
             self.assertEqual(ok.returncode, 0, ok.stdout)
             self.assertEqual(json.loads(ok.stdout)['format'], 'dump')
 
@@ -181,50 +253,66 @@ class ReliabilityTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertEqual(json.loads(result.stdout)['format'], 'tar.gz[elf]')
 
-    def test_summary_modes_and_semantic_stage_results(self):
+    def test_summary_verifies_a_present_manifest_without_interpreting_stage_results(self):
         with tempfile.TemporaryDirectory() as temporary:
             out = Path(temporary)
             (out / 'MEMORY.DMP').write_bytes(Pagedu64Bytes())
             (out / 'vm-memory.elf').write_bytes(ElfBytes())
             (out / 'System.evtx').write_bytes(EvtxBytes())
             (out / 'recovery.log').write_text('fixture\n', encoding='utf-8')
-            (out / 'parse-dump-header.json').write_text('{"ok":true}\n', encoding='utf-8')
-            (out / 'events.json').write_text('{"ok":true}\n', encoding='utf-8')
-            artifactNames = ('MEMORY.DMP', 'vm-memory.elf', 'System.evtx', 'parse-dump-header.json', 'events.json')
+            (out / 'recovery-metadata.json').write_text('{"runId":"fixture-run"}\n', encoding='utf-8')
+            artifactNames = ['MEMORY.DMP', 'vm-memory.elf', 'System.evtx', 'recovery-metadata.json']
 
             def WriteManifest():
                 rows = [f'{hashlib.sha256((out / name).read_bytes()).hexdigest()}  {name}\n' for name in artifactNames]
                 (out / 'checksums.sha256').write_text(''.join(rows), encoding='utf-8')
 
+            def Summarize():
+                return RunHelper(
+                    'write-summary', '--out', str(out), '--stage-errors', str(errors),
+                    '--mode', 'rhov-snapshot-recovery', '--vm', 'fixture-vm', '--namespace', 'fixture-ns',
+                    '--run-id', 'fixture-run',
+                )
+
             WriteManifest()
             errors = out / 'stage-errors.jsonl'
             errors.write_text('', encoding='utf-8')
-            result = RunHelper(
-                'write-summary', '--out', str(out), '--stage-errors', str(errors),
-                '--mode', 'rhov-snapshot-recovery', '--vm', 'fixture-vm', '--namespace', 'fixture-ns', '--run-id', 'fixture-run',
-            )
+            result = Summarize()
             self.assertEqual(result.returncode, 0, result.stdout)
             summary = json.loads((out / 'evidence-summary.json').read_text(encoding='utf-8'))
             self.assertTrue(summary['ok'])
             self.assertNotIn('screenshot', summary['missingRequiredArtifactTypes'])
-            (out / 'events.json').write_text('{"ok":true,"extra":1}\n', encoding='utf-8')
-            tampered = RunHelper(
-                'write-summary', '--out', str(out), '--stage-errors', str(errors),
-                '--mode', 'rhov-snapshot-recovery', '--vm', 'fixture-vm', '--namespace', 'fixture-ns',
-            )
+            # A present manifest is still verified.
+            (out / 'recovery-metadata.json').write_text('{"runId":"fixture-run","extra":1}\n', encoding='utf-8')
+            tampered = Summarize()
             self.assertNotEqual(tampered.returncode, 0)
             self.assertIn('manifest-hash-mismatch', tampered.stdout)
-            (out / 'events.json').write_text('{"ok":true}\n', encoding='utf-8')
-            (out / 'parse-dump-header.json').write_text('{"ok":false}\n', encoding='utf-8')
+            # A stale events.json reporting failure is an ordinary JSON artifact, not a failed stage.
+            (out / 'events.json').write_text('{"ok":false}\n', encoding='utf-8')
+            artifactNames.append('events.json')
             WriteManifest()
-            failed = RunHelper(
+            stale = Summarize()
+            self.assertEqual(stale.returncode, 0, stale.stdout)
+            self.assertNotIn('stage-result-reports-failure', stale.stdout)
+
+    def test_snapshot_recovery_summary_requires_only_memory_and_json(self):
+        # No loose EVTX file, checksum manifest or stage result is needed.
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary)
+            (out / 'vm-memory.elf').write_bytes(ElfBytes())
+            (out / 'recovery-metadata.json').write_text('{"runId":"fixture-run"}\n', encoding='utf-8')
+            errors = out / 'stage-errors.jsonl'
+            errors.write_text('', encoding='utf-8')
+            result = RunHelper(
                 'write-summary', '--out', str(out), '--stage-errors', str(errors),
                 '--mode', 'rhov-snapshot-recovery', '--vm', 'fixture-vm', '--namespace', 'fixture-ns',
             )
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertIn('stage-result-reports-failure', failed.stdout)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            body = json.loads(result.stdout)
+            self.assertTrue(body['ok'])
+            self.assertEqual(body['missingRequiredArtifactTypes'], [])
 
-    def test_summary_requires_named_parser_results_not_arbitrary_json(self):
+    def test_summary_requires_no_stage_result_file(self):
         with tempfile.TemporaryDirectory() as temporary:
             out = Path(temporary)
             (out / 'MEMORY.DMP').write_bytes(Pagedu64Bytes())
@@ -238,10 +326,13 @@ class ReliabilityTests(unittest.TestCase):
                 'write-summary', '--out', str(out), '--stage-errors', str(errors),
                 '--mode', 'rhov-snapshot-recovery', '--vm', 'fixture', '--namespace', 'fixture',
             )
+            # The malformed manifest still fails the summary, but no stage result (events.json or
+            # parse-dump-header.json) is listed as missing.
             self.assertNotEqual(result.returncode, 0)
             body = json.loads(result.stdout)
-            self.assertIn('json:events.json', body['missingRequiredArtifactTypes'])
-            self.assertIn('json:parse-dump-header.json', body['missingRequiredArtifactTypes'])
+            self.assertEqual([], [item for item in body['missingRequiredArtifactTypes'] if item.startswith('json:')])
+            self.assertEqual([{'stage': 'checksum', 'error': 'malformed manifest entry at line 1'}],
+                             body['stageErrors'])
 
     def test_disk_target_maps_to_exact_vmi_pvc(self):
         vmi = {
@@ -268,6 +359,119 @@ class ReliabilityTests(unittest.TestCase):
             self.assertNotEqual(ambiguous.returncode, 0)
             wrong = RunHelper('map-disk', '--vmi-json', str(root / 'vmi.json'), '--domain-xml', str(root / 'domain.xml'), '--target', 'vdb')
             self.assertNotEqual(wrong.returncode, 0)
+
+
+class ExtractionArchiveTests(unittest.TestCase):
+    '''The read-only check of the offline extraction archive and the evidence summary that requires it.'''
+
+    def ValidateArchive(self, data):
+        '''Runs `validate-artifact --type archive` on DATA; returns the result and whether the directory was unchanged.'''
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / EXTRACTION_ARCHIVE_NAME
+            path.write_bytes(data)
+            before = sorted(str(item) for item in Path(temporary).rglob('*'))
+            result = RunHelper('validate-artifact', '--type', 'archive', '--path', str(path))
+            return result, sorted(str(item) for item in Path(temporary).rglob('*')) == before
+
+    def test_complete_archive_passes_without_anything_being_extracted(self):
+        for prefix in ('./', ''):
+            with self.subTest(prefix=prefix):
+                (result, isUnchanged) = self.ValidateArchive(ExtractionArchiveBytes(prefix=prefix))
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(json.loads(result.stdout)['format'], 'archive')
+                self.assertTrue(isUnchanged)
+
+    def test_incomplete_corrupt_or_unsafe_archive_fails_with_its_reason(self):
+        complete = ExtractionArchiveBytes()
+        cases = {
+            'missing-page-file-copy': (ExtractionArchiveWith(EXTRACTION_MEMORY, None), 'archive[incomplete]'),
+            'missing-system-evtx': (ExtractionArchiveWith(EXTRACTION_SYSTEM_EVTX, None), 'archive[incomplete]'),
+            'missing-application-evtx': (ExtractionArchiveWith(EXTRACTION_APPLICATION_EVTX, None), 'archive[incomplete]'),
+            'empty-page-file-copy': (ExtractionArchiveWith(EXTRACTION_MEMORY, b''), 'archive[incomplete]'),
+            'evtx-without-signature': (ExtractionArchiveWith(EXTRACTION_SYSTEM_EVTX, b'not an event log'),
+                                       'archive[bad-member-signature]'),
+            'empty-archive': (ExtractionArchiveBytes({}), 'archive[incomplete]'),
+            'parent-path': (ExtractionArchiveBytes({'../escape.txt': b'x'}, prefix=''), 'archive[unsafe-path]'),
+            'absolute-path': (ExtractionArchiveBytes({'/abs.txt': b'x'}, prefix=''), 'archive[unsafe-path]'),
+            'symlink': (ExtractionArchiveBytes(links=('Windows/link',)), 'archive[unsupported-member]'),
+            'not-gzip': (b'not a gzip stream', 'archive[corrupt]'),
+            'truncated': (complete[:-40], 'archive[corrupt]'),
+            # Every member is intact; only the gzip trailer (CRC and length) is cut, which a tar scan alone would miss.
+            'truncated-gzip-trailer': (complete[:-4], 'archive[corrupt]'),
+        }
+        for (name, (data, expected)) in cases.items():
+            with self.subTest(case=name):
+                (result, isUnchanged) = self.ValidateArchive(data)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(json.loads(result.stdout)['format'], expected)
+                self.assertTrue(isUnchanged)
+
+    def test_archive_with_more_members_than_the_bound_fails_without_reading_them_all(self):
+        bound = LoadReliability().EXTRACTION_ARCHIVE_MAX_MEMBERS
+        files = {**ExtractionFiles(), **{f'filler/{index:05d}': b'' for index in range(bound)}}
+        (result, isUnchanged) = self.ValidateArchive(ExtractionArchiveBytes(files))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(json.loads(result.stdout)['format'], 'archive[too-many-members]')
+        self.assertTrue(isUnchanged)
+
+    def test_archive_members_match_the_extractor_file_map(self):
+        # The extractor's fileArr maps each guest path to its path in the archive (an empty value keeps the guest
+        # path); the script is only read as text.
+        import re
+
+        module = LoadReliability()
+        block = re.search(r'^typeset -A fileArr=\(\n(.*?)^\)$', EXTRACTOR.read_text(encoding='utf-8'), re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(block, f'no fileArr in {EXTRACTOR.name}')
+        lines = block.group(1).splitlines()
+        entries = [re.fullmatch(r"\s*\[(/[^]]+)\]='([^']*)'", line) for line in lines]
+        self.assertTrue(lines and all(entries), lines)
+        members = {(entry.group(2) or entry.group(1)).strip('/') for entry in entries}
+        self.assertEqual(members, set(module.EXTRACTION_ARCHIVE_MEMBERS))
+        self.assertEqual(module.Classify(Path(EXTRACTION_ARCHIVE_NAME)), 'archive')
+        self.assertIsNone(module.Classify(Path('other-archive.tgz')))
+
+    def SummarizeNaturalRun(self, archive, mode='natural-rhov'):
+        '''Writes a passive-watch run directory (no loose EVTX, no manifest) with ARCHIVE (None: no archive) and
+        returns the write-summary result.'''
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary)
+            (out / 'bsod-screenshot.png').write_bytes(PngBytes())
+            (out / 'vm-memory.elf.tar.gz').write_bytes(KubevirtMemoryTargz())
+            (out / 'watcher.log').write_text('fixture\n', encoding='utf-8')
+            (out / 'recovery-metadata.json').write_text('{"runId":"fixture-run"}\n', encoding='utf-8')
+            if archive is not None:
+                (out / EXTRACTION_ARCHIVE_NAME).write_bytes(archive)
+            errors = out / 'stage-errors.jsonl'
+            errors.write_text('', encoding='utf-8')
+            return RunHelper(
+                'write-summary', '--out', str(out), '--stage-errors', str(errors), '--mode', mode,
+                '--vm', 'fixture-vm', '--namespace', 'fixture-ns', '--run-id', 'fixture-run',
+            )
+
+    def test_natural_summary_requires_one_valid_extraction_archive_but_no_loose_evtx_or_manifest(self):
+        passed = self.SummarizeNaturalRun(ExtractionArchiveBytes())
+        self.assertEqual(passed.returncode, 0, passed.stdout)
+        body = json.loads(passed.stdout)
+        self.assertTrue(body['ok'])
+        self.assertEqual(body['missingRequiredArtifactTypes'], [])
+        self.assertIn(('archive', 'archive', True), [(item['type'], item['format'], item['valid']) for item in body['artifacts']])
+
+        missing = self.SummarizeNaturalRun(None)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(json.loads(missing.stdout)['missingRequiredArtifactTypes'], ['archive'])
+
+        partial = self.SummarizeNaturalRun(ExtractionArchiveWith(EXTRACTION_SYSTEM_EVTX, None))
+        self.assertNotEqual(partial.returncode, 0)
+        body = json.loads(partial.stdout)
+        self.assertEqual([(item['type'], item['format']) for item in body['invalidArtifacts']], [('archive', 'archive[incomplete]')])
+        self.assertEqual(body['missingRequiredArtifactTypes'], ['archive'])
+
+    def test_retired_intentional_mode_fails_the_summary_as_unknown(self):
+        result = self.SummarizeNaturalRun(ExtractionArchiveBytes(), mode='intentional-rhov')
+        self.assertNotEqual(result.returncode, 0)
+        body = json.loads(result.stdout)
+        self.assertFalse(body['ok'])
+        self.assertEqual(body['stageErrors'], [{'stage': 'summary', 'error': 'unknown summary mode: intentional-rhov'}])
 
 
 class GuestAgentExitTests(unittest.TestCase):
