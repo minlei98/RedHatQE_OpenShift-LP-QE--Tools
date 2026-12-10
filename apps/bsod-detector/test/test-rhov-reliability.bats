@@ -31,8 +31,8 @@ EOF
   chmod +x "$BATS_TMPDIR/mockbin/python3" "$BATS_TMPDIR/mockbin/findmnt"
 }
 
-# Default validator JSON accepted by the guest jq checks when --require-trigger stages NotMyFault.
-PREFLIGHT_OK_JSON='{"script":"validate-crash-settings.ps1","action":"validated","ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"adequate":true},"notMyFault":{"status":"staged","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","archiveSHA256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","resolvedSource":"https://download.sysinternals.com/files/NotMyFault.zip","stagedPath":"C:\\Temp\\nmf\\notmyfaultc64.exe"}}'
+# Default validator JSON accepted by the guest jq checks.
+PREFLIGHT_OK_JSON='{"script":"validate-crash-settings.ps1","action":"validated","ok":true,"matchesRecommended":true,"current":{"AutoReboot":0},"pageFile":{"adequate":true}}'
 
 MakePreflightMocks() {
   MakePythonAndFindmntMocks
@@ -142,7 +142,7 @@ RunPreflight() {
       --metadata "$out/recovery-metadata.json" --run-id "$runId" \
       --evidence-mount "$EVIDENCE_ROOT" --evidence-volume-kind pvc --evidence-storage-id fixture-evidence-pvc \
       --snap-class fixture-snapshot-class \
-      "${imageArgArr[@]}" --memory-dump-pvc fixture-memory --require-trigger "${preflightExtraArr[@]}"
+      "${imageArgArr[@]}" --memory-dump-pvc fixture-memory "${preflightExtraArr[@]}"
 }
 
 @test 'preflight proves mount identity, recovery probe, validator, and disk-to-PVC mapping' {
@@ -164,14 +164,33 @@ RunPreflight() {
   [ "$(jq -r .domain "$metadata")" = fixture-ns_fixture-vm ]
   [ "$(jq -r .recoveryImage "$metadata")" = "$FIXTURE_IMAGE" ]
   [ "$(jq -r .recoveryImageContract "$metadata")" = 'bash+guestfish-v1' ]
-  [ "$(jq -r .artifacts.notMyFault.status "$metadata")" = staged ]
+  # Nothing is staged in the guest, so the metadata records no trigger artifact.
+  [ "$(jq -r 'has("artifacts")' "$metadata")" = false ]
   # The probe Pod satisfies the restricted Pod Security profile.
   jq -se 'map(select(.kind == "Pod")) | length == 1 and (.[0].spec.automountServiceAccountToken == false) and
     (.[0].spec.containers[0].securityContext | .runAsNonRoot == true and .seccompProfile.type == "RuntimeDefault" and
      .allowPrivilegeEscalation == false and .readOnlyRootFilesystem == true and .capabilities.drop == ["ALL"])' "$BATS_TMPDIR/apply.log"
   # guest-agent.py receives the namespace, VM, launcher Pod and domain it reads (same names watch-crash.sh exports).
   grep -qx 'fixture-ns|fixture-vm|virt-launcher-fixture-vm-current|fixture-ns_fixture-vm|ping' "$BATS_TMPDIR/guest-agent.log"
-  grep -q "|psfile $BATS_TMPDIR/guest/validate-crash-settings.ps1 .* -dataFile C:.Windows.Temp.crash-control.json -stageNotMyFault\$" "$BATS_TMPDIR/guest-agent.log"
+  # The validator runs read-only with the data file as its only argument.
+  grep -q "|psfile $BATS_TMPDIR/guest/validate-crash-settings.ps1 .* -dataFile C:.Windows.Temp.crash-control.json\$" "$BATS_TMPDIR/guest-agent.log"
+  [ "$(grep -ci 'notmyfault' "$BATS_TMPDIR/guest-agent.log" || true)" -eq 0 ]
+}
+
+@test 'preflight refuses the retired --require-trigger and unknown options before any call' {
+  export EVIDENCE_ROOT="$BATS_TMPDIR/evidence" OC_LOG="$BATS_TMPDIR/oc.log"
+  mkdir "$EVIDENCE_ROOT"; echo fixture-evidence-pvc > "$EVIDENCE_ROOT/.bsod-storage-identity"; MakePreflightMocks
+  # Not created in advance, so a refusal must leave the evidence root untouched.
+  preflightOut="$EVIDENCE_ROOT/fixture-run-001"
+  local option=''
+  for option in --require-trigger --bogus; do
+    preflightExtraArr=("$option"); RunPreflight
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"preflight-rhov: ERROR: [args] unknown argument: $option"* ]]
+    # Refused while the arguments are read: no cluster, guest, virtctl or findmnt call and nothing created.
+    [ ! -e "$OC_LOG" ]; [ ! -e "$BATS_TMPDIR/guest-agent.log" ]; [ ! -e "$BATS_TMPDIR/virtctl.log" ]
+    [ ! -e "$BATS_TMPDIR/findmnt.log" ]; [ ! -e "$preflightOut" ]
+  done
 }
 
 @test 'preflight rejects ephemeral evidence storage, bad validator JSON, wrong disk, and failed probe' {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fail-closed RHOV preflight validation before crash injection and watcher arming.
+# Fail-closed RHOV preflight validation before watcher arming.
 # Verifies: local inputs and helpers, evidence storage, cluster permissions, VM/VMI state, storage
 # configuration, recovery-image capability and the guest's crash settings.
 # Produces the metadata JSON consumed by watch-crash.sh and extract--guest-os--crash-info.sh.
@@ -7,9 +7,9 @@
 # directory is created when missing (only after its placement is validated) and set to mode 0700, and
 # a durability probe file is written and removed in it; missing evidence and memory-dump PVCs are
 # created; a temporary probe Pod runs and is deleted on exit. In the guest it uploads and runs the
-# read-only validate-crash-settings.ps1 with crash-control.json (C:\Windows\Temp); with
-# --require-trigger the validator also stages the latest NotMyFault. No VM lifecycle, registry, page
-# file, agent installation or reboot changes (runStrategy must be Manual).
+# read-only validate-crash-settings.ps1 with crash-control.json (C:\Windows\Temp), which stages
+# nothing. No VM lifecycle, registry, page file, agent installation or reboot changes (runStrategy must
+# be Manual).
 # Phases run in this order and Die names the failing one: args, tools, config, local-inputs,
 # evidence-storage, run-output, vm, storage, rbac, recovery-image, guest, metadata.
 set -euxo pipefail; shopt -s inherit_errexit
@@ -24,7 +24,7 @@ typeset appDir="${srcDir}/../../.."
 # validate-crash-settings.ps1 (any other file name is refused before anything runs, and the output
 # must come from that validator). There is no fallback to the former configuration script.
 typeset -A cfgArr=(
-    [ns]='' [vm]='' [outDir]='' [metadataFile]='' [runId]='' [diskTarget]='' [isTriggerRequired]=0
+    [ns]='' [vm]='' [outDir]='' [metadataFile]='' [runId]='' [diskTarget]=''
     [snapClass]="${BSOD_DET__SNAPSHOT__CLASS:-}" [recoveryImage]="${BSOD_DET__RECOVERY__IMAGE:-}"
     [memoryPvc]="${BSOD_DET__MEMORY__DUMP_PVC:-}" [evidenceRoot]="${BSOD_DET__EVIDENCE__MOUNT:-}"
     [evidenceKind]="${BSOD_EVIDENCE_VOLUME_KIND:-}" [evidenceId]="${BSOD_DET__EVIDENCE__STORAGE_ID:-}"
@@ -133,9 +133,8 @@ trap 'exit 143' TERM
 
 while (($#)); do
     case "${1}" in
-      (--require-trigger) cfgArr[isTriggerRequired]=1; shift;;
       (-h|--help)
-        echo "usage: ${scrName} --ns NS --vm VM --out RUN_DIR --metadata FILE --run-id ID --evidence-mount MOUNT --evidence-volume-kind pvc|network|csi --evidence-storage-id ID --snap-class CLASS --recovery-image IMAGE@sha256:DIGEST --memory-dump-pvc PVC [--disk-target vda] [--require-trigger]"
+        echo "usage: ${scrName} --ns NS --vm VM --out RUN_DIR --metadata FILE --run-id ID --evidence-mount MOUNT --evidence-volume-kind pvc|network|csi --evidence-storage-id ID --snap-class CLASS --recovery-image IMAGE@sha256:DIGEST --memory-dump-pvc PVC [--disk-target vda]"
         exit 0
         ;;
       (*)
@@ -329,9 +328,8 @@ done
 ((isPingOk)) || Die "qemu guest agent did not answer ${pingTries} pings: the VM must run a golden image with the QEMU-GA service installed and running (configure--OS.ps1 -task 0x02 installs and verifies it); start the service or rebuild the image"
 
 # Read-only validation: the guest's crash settings must already match crash-control.json (the
-# golden image configures them; nothing is changed or rebooted here). With --require-trigger the
-# validator also stages the latest NotMyFault and reports its source and SHA-256.
-typeset -a validatorArgArr=(-dataFile "${cfgArr[guestCtlFile]}"); ((cfgArr[isTriggerRequired] == 0)) || validatorArgArr+=(-stageNotMyFault)
+# golden image configures them; nothing is changed or rebooted here).
+typeset -a validatorArgArr=(-dataFile "${cfgArr[guestCtlFile]}")
 typeset validation=''; validation="$(RunTimed 300 "${guestAgentArr[@]}" psfile "${cfgArr[validatorScript]}" \
   --companion "${cfgArr[crashControlFile]}" "${cfgArr[guestCtlFile]}" -- \
   "${validatorArgArr[@]}")" || Die "guest crash-setting validation failed: ${validation}"
@@ -340,14 +338,6 @@ jq -se 'length == 1' <<<"${validation}" 1> /dev/null || Die "guest crash-setting
 jq -e '.script == "validate-crash-settings.ps1" and .action == "validated" and .ok == true and
   .matchesRecommended == true and .current.AutoReboot == 0 and .pageFile.adequate == true' <<<"${validation}" 1> /dev/null || \
   Die "guest crash settings do not match the golden image (nothing was changed; rebuild or fix the golden image): $(jq -c '{mismatches,pageFile}' <<<"${validation}" || printf '%s' "${validation}")"
-typeset notMyFault='null'
-if ((cfgArr[isTriggerRequired])); then
-    # Staged from the official HTTPS host with both SHA-256 values, which are recorded lower-case.
-    notMyFault="$(jq -ce '.notMyFault | select(.status == "staged" and (.sha256 | test("^[0-9A-Fa-f]{64}$")) and
-      (.archiveSHA256 | test("^[0-9A-Fa-f]{64}$")) and (.resolvedSource | startswith("https://download.sysinternals.com/")) and
-      .stagedPath == "C:\\Temp\\nmf\\notmyfaultc64.exe") | .sha256 |= ascii_downcase | .archiveSHA256 |= ascii_downcase' <<<"${validation}")" || \
-      Die "the latest NotMyFault was not staged: $(jq -c .notMyFault <<<"${validation}")"
-fi
 
 typeset guestChecks=''; guestChecks="$(RunTimed 60 "${guestAgentArr[@]}" exec powershell.exe -NoProfile -Command \
   "\$r=[ordered]@{windows=(Test-Path 'C:\Windows');dumpParent=(Test-Path 'C:\Windows')}; \$r|ConvertTo-Json -Compress")" || Die 'guest diagnostic path verification failed'
@@ -370,11 +360,11 @@ for key in "${!metaArr[@]}"; do metaArgArr+=(--arg "${key}" "${metaArr[${key}]}"
 typeset armedEpoch=''; armedEpoch="$(date -u +%s)"
 typeset temporary="${cfgArr[metadataFile]}.tmp"
 jq -ne "${metaArgArr[@]}" --argjson armedEpoch "${armedEpoch}" --argjson inventory "${inventory}" \
-  --argjson notMyFault "${notMyFault}" --argjson evidenceMount "${evidenceMount}" \
+  --argjson evidenceMount "${evidenceMount}" \
   '$ARGS.named | {schema:2,runId,outputDir,namespace,vm,launcherPod,domain,node,
     guestPvc,diskName,diskTarget,memoryDumpPvc,snapshotClass,storageClass,storageProvisioner,
     storageSize,volumeMode,recoveryImage,recoveryImageContract:"bash+guestfish-v1",
-    armedEpoch,preCrashInventory:.inventory,artifacts:{notMyFault},
+    armedEpoch,preCrashInventory:.inventory,
     evidenceMount:(.evidenceMount + {kind:.mountKind,id:.mountId})} | select(all(.[]; . != null))' > "${temporary}" || { rm -f "${temporary}"; Die 'metadata document is incomplete'; }
 chmod 0600 "${temporary}"; mv -f "${temporary}" "${cfgArr[metadataFile]}"
 

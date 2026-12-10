@@ -47,7 +47,8 @@ These scripts manage the full BSOD detection and artifact extraction pipeline or
 - Registers `OnSignal` on INT/TERM (exits with correct signal code)
 
 **Phase 1 — Preflight** (`preflight-rhov.sh`)
-- Runs `preflight-rhov.sh --require-trigger` (see the `preflight-rhov.sh` section)
+- Runs `preflight-rhov.sh --require-trigger` (see the `preflight-rhov.sh` section). Preflight no longer accepts that flag
+  and refuses it as an unknown argument in its `args` phase, so this script now stops there (PR #64 removes it)
 - Exports `BSOD_DET__POD__NAME` and `BSOD_DET__DOMAIN__NAME` from metadata
 
 **Phase 2 — Guest cleanup**
@@ -150,7 +151,7 @@ evidence-summary.json        (final pipeline verdict)
 
 ### `preflight-rhov.sh`
 
-**Purpose**: Fail-closed check before a watcher is armed or a crash is injected. Every failed check stops the script with
+**Purpose**: Fail-closed check before a watcher is armed. Every failed check stops the script with
 `preflight-rhov: ERROR: [<phase>] <message>`, which appears in the xtrace output on stderr, and a nonzero exit. On success
 it writes the recovery metadata that `watch-crash.sh` and `extract--guest-os--crash-info.sh` read.
 
@@ -159,11 +160,13 @@ it writes the recovery metadata that `watch-crash.sh` and `extract--guest-os--cr
 ```
 preflight-rhov.sh --ns NS --vm VM --out RUN_DIR --metadata FILE --run-id ID \
     --evidence-mount MOUNT --evidence-volume-kind pvc|network|csi --evidence-storage-id ID \
-    --snap-class CLASS --recovery-image IMAGE@sha256:DIGEST --memory-dump-pvc PVC [--disk-target vda] [--require-trigger]
+    --snap-class CLASS --recovery-image IMAGE@sha256:DIGEST --memory-dump-pvc PVC [--disk-target vda]
 ```
 
-Callers: `watch-crash.sh` (when started without `--metadata`) and `trigger-bsod-intentional.sh` (with `--require-trigger`). Both
-create `RUN_DIR` inside the evidence directory before they call preflight.
+Callers: `watch-crash.sh` (when started without `--metadata`), which creates `RUN_DIR` inside the evidence directory before
+it calls preflight. The retired `--require-trigger` flag is refused as an unknown argument in the `args` phase, before any
+tool, cluster or guest call; `trigger-bsod-intentional.sh` on this branch's base still passes it and therefore stops there
+(PR #64 removes that script).
 
 **Prerequisites**:
 - Local tools: `oc`, `virtctl` (with `memory-dump get` and `memory-dump download`), `jq`, `python3`, `sha256sum`, `findmnt`,
@@ -205,7 +208,7 @@ file must match; a missing file or a name found in more than one directory is fa
 | `storage` | Evidence PVC (unless kind `network` with the identity marker) and memory-dump PVC are Bound and Filesystem mode; memory-dump PVC differs from the guest PVC; snapshot driver matches the provisioner; VolumeSnapshot API present | Creates a missing PVC (ReadWriteOnce, guest storage class; evidence `BSOD_DET__EVIDENCE__STORAGE_SIZE`, memory-dump guest disk size) and waits up to 120 s for it to bind |
 | `rbac` | `oc auth can-i` in the VM namespace: first `create` on the `pods/portforward` subresource (see Port-forward permission), then the VM, Pod, event, PVC and VolumeSnapshot permissions listed in the script | None |
 | `recovery-image` | A probe Pod checks the recovery image for `bash` and `guestfish`, runs `guestfish --version` and must succeed within 120 s | Temporary Pod (restricted profile: non-root, `RuntimeDefault` seccomp, no privilege escalation, read-only root filesystem, all capabilities dropped, no service-account token), deleted afterwards and on exit |
-| `guest` | QEMU guest agent answers one of 5 pings; validator JSON is exactly one document with `script`, `action: validated`, `ok`, `matchesRecommended`, `pageFile.adequate` true and `current.AutoReboot` 0; with `--require-trigger`, NotMyFault staged from `https://download.sysinternals.com/` with SHA-256 values; `C:\Windows` present; `MEMORY.DMP` inventory | Uploads the validator and `crash-control.json` to `C:\Windows\Temp`; with `--require-trigger` the validator stages NotMyFault in `C:\Temp\nmf` |
+| `guest` | QEMU guest agent answers one of 5 pings; validator JSON is exactly one document with `script`, `action: validated`, `ok`, `matchesRecommended`, `pageFile.adequate` true and `current.AutoReboot` 0; `C:\Windows` present; `MEMORY.DMP` inventory | Uploads the validator and `crash-control.json` to `C:\Windows\Temp`; the validator itself stages nothing |
 | `metadata` | All metadata fields present | Writes `--metadata` (mode `0600`, through a temporary file) |
 
 Preflight does not change the VM lifecycle, guest registry, page file or guest agent, and does not reboot the guest.
@@ -254,7 +257,7 @@ For `guest-agent.py`, preflight exports `BSOD_DET__NAMESPACE`, `BSOD_DET__VM__NA
 **Output**: the `--metadata` file (schema 2): `runId`, `outputDir`, `namespace`, `vm`, `launcherPod`, `domain`, `node`,
 `guestPvc`, `diskName`, `diskTarget`, `memoryDumpPvc`, `snapshotClass`, `storageClass`, `storageProvisioner`, `storageSize`,
 `volumeMode`, `recoveryImage`, `recoveryImageContract` (`bash+guestfish-v1`), `armedEpoch`, `preCrashInventory`
-(`MEMORY.DMP` only), `artifacts.notMyFault` (`null` without `--require-trigger`) and `evidenceMount`
+(`MEMORY.DMP` only) and `evidenceMount`
 (`target`, `source`, `fsType`, `device`, `kind`, `id`). `evidenceMount.target` is the mount point that contains the evidence
 directory, which can be a parent of it.
 
@@ -458,12 +461,15 @@ guest-agent.py <cmd>
 
 ## Execution Flow (Intentional Crash)
 
+Retired: preflight refuses `--require-trigger` and the validator stages nothing, so this flow stops in preflight's `args`
+phase. It is kept here because `trigger-bsod-intentional.sh` is still on this branch's base (PR #64 removes it).
+
 ```
 trigger-bsod-intentional.sh
   ├─ preflight-rhov.sh --require-trigger
   │    ├─ Evidence directory, run output, VM, storage, RBAC and recovery-image probe checks
   │    ├─ QGA ping (5 retries)
-  │    ├─ validate-crash-settings.ps1 (read-only) → settings match, NotMyFault staged
+  │    ├─ validate-crash-settings.ps1 (read-only) → settings match
   │    └─ write recovery-metadata.json
   │
   ├─ Clear and verify stale guest dumps
@@ -519,8 +525,8 @@ INT and TERM exit with status 130 and 143; the EXIT trap still runs.
 
 #### Output
 
-- `--metadata` file (schema 2) with the VM, launcher Pod, disk/PVC mapping, storage, recovery image, pre-crash inventory,
-  NotMyFault audit record and evidence filesystem fields.
+- `--metadata` file (schema 2) with the VM, launcher Pod, disk/PVC mapping, storage, recovery image, pre-crash inventory
+  and evidence filesystem fields.
 
 ---
 
